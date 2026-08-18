@@ -11,7 +11,13 @@ import {
   X,
 } from 'lucide-react';
 
-const API_BASE_URL = 'http://127.0.0.1:8000';
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
+const apiClient = axios.create({
+  baseURL: API_BASE_URL,
+  headers: {
+    'X-API-Key': import.meta.env.VITE_API_KEY || '',
+  },
+});
 
 const STCHATGPT_DEFAULT_BASE_URL = 'https://api-ai-bridge.st.com/chatgpt/api/client-apps';
 const STCHATGPT_DEFAULT_CLIENT_APP_NAME = 'stm32-cube-client-app';
@@ -829,7 +835,7 @@ const App = () => {
     }));
 
     try {
-      const res = await axios.get(`${API_BASE_URL}/stchatgpt-config`);
+      const res = await apiClient.get('/stchatgpt-config');
       const payload = res.data || {};
 
       setStChatGPTConfig((prev) => ({
@@ -934,7 +940,7 @@ const App = () => {
     }));
 
     try {
-      const res = await axios.post(`${API_BASE_URL}/stchatgpt-config`, payload);
+      const res = await apiClient.post('/stchatgpt-config', payload);
       const returned = res.data || {};
 
       setStChatGPTConfig((prev) => ({
@@ -1451,7 +1457,7 @@ const App = () => {
     if (!ok) return;
 
     try {
-      const res = await axios.post(`${API_BASE_URL}/apply-fix`, {
+      const res = await apiClient.post('/apply-fix', {
         job_name: fix.job_name,
         script_type: fix.script_type,
         old_script: fix.old_script || '',
@@ -1565,7 +1571,7 @@ const App = () => {
     });
 
     try {
-      const res = await axios.get(`${API_BASE_URL}/mcp-tools`);
+      const res = await apiClient.get('/mcp-tools');
       if (lastToolsCatalogRequestRef.current !== requestKey) return;
 
       setToolsCatalog({
@@ -2044,7 +2050,7 @@ const App = () => {
     setLoading(true);
 
     try {
-      const res = await axios.post(`${API_BASE_URL}/chat`, {
+      const res = await apiClient.post('/chat', {
         message: trimmed,
         provider: llmProvider,
       });
