@@ -13,8 +13,9 @@ from typing import Literal, Optional, Tuple, List, Dict, Any
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
@@ -25,6 +26,27 @@ load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# ERRORS
+# ============================================================
+
+class ConfigurationError(RuntimeError):
+    """A required runtime configuration (env var, API key) is missing or invalid."""
+
+
+class UpstreamServiceError(RuntimeError):
+    """Jenkins, the MCP server or the LLM backend failed or returned unusable data."""
+
+
+def describe_http_error(error: httpx.HTTPStatusError, *, max_body_chars: int = 500) -> str:
+    body = (error.response.text or "").strip().replace("\n", " ")
+    if len(body) > max_body_chars:
+        body = body[:max_body_chars] + "..."
+    detail = f"HTTP {error.response.status_code} from {error.request.url}"
+    return f"{detail}: {body}" if body else detail
+
 
 # ============================================================
 # CONFIG
@@ -99,8 +121,11 @@ def load_stchatgpt_runtime_config() -> dict:
                 for key in config.keys():
                     if stored.get(key) not in (None, ""):
                         config[key] = _normalize_string(stored.get(key), config[key])
-        except Exception as e:
-            logger.warning(f"Failed to read ST ChatGPT runtime config: {e}")
+        except (OSError, ValueError) as e:
+            logger.warning(
+                f"Ignoring unreadable ST ChatGPT runtime config at {STCHATGPT_RUNTIME_FILE}: {e} "
+                "— falling back to environment defaults."
+            )
     config["api_key"]          = _normalize_string(config.get("api_key"), "")
     config["base_url"]         = _normalize_string(config.get("base_url"), STCHATGPT_BASE_URL).rstrip("/")
     config["client_app_name"]  = _normalize_string(config.get("client_app_name"), STCHATGPT_CLIENT_APP_NAME)
@@ -131,8 +156,11 @@ def save_stchatgpt_runtime_config(partial_config: dict) -> dict:
         json.dump(merged, f, ensure_ascii=False, indent=2)
     try:
         os.chmod(STCHATGPT_RUNTIME_FILE, 0o600)
-    except Exception:
-        pass
+    except OSError as e:
+        logger.warning(
+            f"Could not restrict permissions of {STCHATGPT_RUNTIME_FILE} to 0600: {e} "
+            "— the stored API key may be readable by other users."
+        )
     return merged
 
 
@@ -240,6 +268,7 @@ class ToolsCatalogResponse(BaseModel):
     tool_count:   int
     groups:       List[ToolGroup]
     raw_tools:    Optional[List[ToolListItem]] = None
+    warning:      Optional[str] = None
 
 
 # ============================================================
@@ -599,11 +628,16 @@ def parse_model_json(text: str) -> dict:
     except json.JSONDecodeError as first_err:
         try:
             from json_repair import repair_json  # type: ignore
+        except ImportError:
+            logger.warning("Model returned invalid JSON and json_repair is not installed; cannot repair.")
+            raise
+        try:
             repaired = repair_json(blob)
             repaired = escape_raw_control_chars_in_strings(repaired)
             return json.loads(repaired)
-        except Exception:
-            raise first_err
+        except (ValueError, TypeError) as repair_err:
+            logger.warning(f"json_repair could not fix the model JSON: {repair_err}")
+            raise first_err from repair_err
 
 
 def truncate_text(text: str, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> str:
@@ -870,8 +904,8 @@ def render_tool_output_hint(tool_name: str, output: str) -> str:
                     f"- Clouds that can provide agents: {clouds}",
                 ])
             return pretty_json_value(parsed)
-        except Exception:
-            pass
+        except (ValueError, TypeError) as e:
+            logger.debug(f"Tool output for '{tool_name}' looked like JSON but could not be rendered: {e}")
     return text
 
 
@@ -896,8 +930,17 @@ async def ollama_chat(messages, *, temperature: float, num_ctx: int, num_thread:
                 },
             },
         )
-        res.raise_for_status()
-        return res.json().get("message", {}).get("content", "").strip()
+        try:
+            res.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            raise UpstreamServiceError(f"Ollama request failed — {describe_http_error(e)}") from e
+        try:
+            data = res.json()
+        except ValueError as e:
+            raise UpstreamServiceError(f"Ollama returned a non-JSON response: {e}") from e
+        if not isinstance(data, dict):
+            raise UpstreamServiceError(f"Ollama returned an unexpected payload type: {type(data).__name__}")
+        return str(data.get("message", {}).get("content", "") or "").strip()
 
 
 async def openai_chat(
@@ -917,7 +960,7 @@ async def openai_chat(
     resolved_effort  = (reasoning_effort or runtime_cfg.get("reasoning_effort") or "none").strip().lower()
 
     if not api_key:
-        raise RuntimeError(
+        raise ConfigurationError(
             "ST ChatGPT API key is not configured. Open the ST ChatGPT popup and save the runtime config."
         )
 
@@ -950,10 +993,16 @@ async def openai_chat(
 
     async with httpx.AsyncClient(timeout=None) as client:
         res = await client.post(base_url, json=payload, headers=headers)
-        res.raise_for_status()
-        data = res.json()
+        try:
+            res.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            raise UpstreamServiceError(f"ST ChatGPT request failed — {describe_http_error(e)}") from e
+        try:
+            data = res.json()
+        except ValueError as e:
+            raise UpstreamServiceError(f"ST ChatGPT returned a non-JSON response: {e}") from e
         if isinstance(data, dict) and data.get("errorMessage"):
-            raise RuntimeError(f"ST ChatGPT API error {data.get('errorCode')}: {data.get('errorMessage')}")
+            raise UpstreamServiceError(f"ST ChatGPT API error {data.get('errorCode')}: {data.get('errorMessage')}")
         completion = data.get("completion", "") if isinstance(data, dict) else ""
         return str(completion).strip()
 
@@ -981,13 +1030,18 @@ async def llm_chat(
             )
         return await ollama_chat(messages, temperature=temperature, num_ctx=num_ctx, num_thread=num_thread)
     except Exception as e:
-        logger.error(f"LLM call failed (provider={provider}): {e}")
+        logger.error(f"LLM call failed (provider={provider}): {e}", exc_info=True)
         if provider in {"openai", "stchatgpt"} and OPENAI_FALLBACK_TO_OLLAMA:
             logger.warning("ST ChatGPT failed; falling back to Ollama.")
-            return await ollama_chat(messages, temperature=temperature, num_ctx=num_ctx, num_thread=num_thread)
+            try:
+                return await ollama_chat(messages, temperature=temperature, num_ctx=num_ctx, num_thread=num_thread)
+            except Exception as fallback_err:
+                raise UpstreamServiceError(
+                    f"ST ChatGPT failed ({e}) and the Ollama fallback also failed ({fallback_err})."
+                ) from fallback_err
         if provider in {"openai", "stchatgpt"}:
-            raise RuntimeError(
-                "ST ChatGPT inference failed. Switch to Local (Ollama) mode or check ST network/API access."
+            raise UpstreamServiceError(
+                f"ST ChatGPT inference failed ({e}). Switch to Local (Ollama) mode or check ST network/API access."
             ) from e
         raise
 
@@ -1011,17 +1065,25 @@ async def _get_crumb_headers(client: httpx.AsyncClient) -> dict:
             headers={"Authorization": auth_header},
         )
         if res.status_code != 200:
+            logger.warning(
+                f"Jenkins crumb issuer returned HTTP {res.status_code}; continuing without a CSRF crumb "
+                "— POST requests may be rejected with 403."
+            )
             return {}
         data = res.json()
         return {data["crumbRequestField"]: data["crumb"]}
-    except Exception:
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        logger.warning(
+            f"Could not obtain a Jenkins CSRF crumb ({e}); continuing without one "
+            "— POST requests may be rejected with 403."
+        )
         return {}
 
 
 async def _jenkins_post(path: str, content: Optional[bytes] = None):
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError("JENKINS_AUTH environment variable is not set")
     url = f"{JENKINS_BASE_URL}{path}"
     async with httpx.AsyncClient() as client:
         headers = {"Authorization": auth_header}
@@ -1036,7 +1098,7 @@ async def _jenkins_post(path: str, content: Optional[bytes] = None):
 async def get_job_config_xml(job_full_name: str) -> str:
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError("JENKINS_AUTH environment variable is not set")
     job_path = _job_path_from_full_name(job_full_name)
     url = f"{JENKINS_BASE_URL}{job_path}/config.xml"
     async with httpx.AsyncClient() as client:
@@ -1048,7 +1110,7 @@ async def get_job_config_xml(job_full_name: str) -> str:
 async def update_job_config_xml(job_full_name: str, new_config_xml: str):
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError("JENKINS_AUTH environment variable is not set")
     job_path = _job_path_from_full_name(job_full_name)
     url = f"{JENKINS_BASE_URL}{job_path}/config.xml"
     async with httpx.AsyncClient() as client:
@@ -1063,6 +1125,20 @@ async def trigger_job_build(job_full_name: str):
     await _jenkins_post(f"{job_path}/build")
 
 
+def finalize_bulk_result(summary: str, results: List[str], *, ok: int) -> str:
+    """Return the aggregated report, or raise when every target failed.
+
+    Partial failures stay in the report so the caller sees which targets failed;
+    a total failure is escalated so it is never reported as a success.
+    """
+    body = summary + "\n" + "\n".join(results)
+    if results and ok == 0:
+        if any(r.startswith("[DENIED]") for r in results):
+            raise PermissionError(body)
+        raise UpstreamServiceError(body)
+    return body
+
+
 async def trigger_jobs_builds(job_full_names: List[str]) -> str:
     results = []
     ok = 0
@@ -1072,8 +1148,11 @@ async def trigger_jobs_builds(job_full_names: List[str]) -> str:
             ok += 1
             results.append(f"[OK] Triggered build for job '{job}'")
         except Exception as e:
+            logger.warning(f"Triggering build for job '{job}' failed: {e}")
             results.append(f"[FAILED] Job '{job}': {e}")
-    return f"Triggered {ok}/{len(job_full_names)} build(s).\n" + "\n".join(results)
+    return finalize_bulk_result(
+        f"Triggered {ok}/{len(job_full_names)} build(s).", results, ok=ok
+    )
 
 
 async def delete_job(job_full_name: str):
@@ -1111,7 +1190,7 @@ async def abort_build(job_full_name: str, build_number=None):
 async def get_build_console_text(job_full_name: str, build_number=None) -> str:
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError("JENKINS_AUTH environment variable is not set")
     selector = coerce_build_selector(build_number)
     job_path  = _job_path_from_full_name(job_full_name)
     url = f"{JENKINS_BASE_URL}{job_path}/{selector}/consoleText"
@@ -1125,7 +1204,7 @@ async def get_build_console_text(job_full_name: str, build_number=None) -> str:
 async def get_job_info_rest(job_full_name: str) -> dict:
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError("JENKINS_AUTH environment variable is not set")
     job_path = _job_path_from_full_name(job_full_name)
     fields = (
         "name,displayName,description,buildable,color,healthReport,"
@@ -1145,7 +1224,7 @@ async def get_job_info_rest(job_full_name: str) -> dict:
 async def get_builds_history_rest(job_full_name: str, count: int = 10) -> list:
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError("JENKINS_AUTH environment variable is not set")
     count    = max(1, min(count, 100))
     job_path = _job_path_from_full_name(job_full_name)
     fields   = f"builds[number,result,duration,timestamp,url,building]{{0,{count}}}"
@@ -1159,7 +1238,7 @@ async def get_builds_history_rest(job_full_name: str, count: int = 10) -> list:
 async def get_running_builds_rest(job_full_name: Optional[str] = None) -> list:
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError("JENKINS_AUTH environment variable is not set")
     if job_full_name:
         job_path = _job_path_from_full_name(job_full_name)
         fields   = "builds[number,url,building,timestamp,duration,estimatedDuration]{0,10}"
@@ -1214,15 +1293,18 @@ def extract_freestyle_shell_script(config_xml: str) -> str:
 
 
 def extract_job_script_and_type(config_xml: str) -> Tuple[str, str]:
+    failures = []
     try:
         return "groovy", extract_inline_pipeline_script(config_xml)
-    except Exception:
-        pass
+    except (ValueError, ET.ParseError) as e:
+        failures.append(f"pipeline: {e}")
     try:
         return "bash", extract_freestyle_shell_script(config_xml)
-    except Exception:
-        pass
-    raise ValueError("Unable to extract a supported Jenkins script from config.xml")
+    except (ValueError, ET.ParseError) as e:
+        failures.append(f"freestyle shell: {e}")
+    raise ValueError(
+        "Unable to extract a supported Jenkins script from config.xml (" + "; ".join(failures) + ")"
+    )
 
 
 def update_pipeline_script_in_config(config_xml: str, new_script: str) -> str:
@@ -1283,7 +1365,7 @@ def patch_inline_groovy_script(current_script: str, old_fragment: str, new_fragm
 async def mcp_session_ctx():
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError("JENKINS_AUTH environment variable is not set")
     headers = {"Authorization": auth_header, "Accept": "text/event-stream"}
     async with sse_client(JENKINS_MCP_URL, headers=headers, timeout=30.0) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
@@ -1318,15 +1400,22 @@ def build_schema_map_from_tools(tools: list) -> Dict[str, Dict[str, Any]]:
 
 
 async def get_mcp_tools_inventory() -> Tuple[str, set, Dict[str, Dict[str, Any]]]:
+    """Return (warning, tool_names, schema_map).
+
+    `warning` is empty on success and describes the degradation otherwise, so
+    callers can tell the user that only internal tools are available.
+    """
     try:
         tools      = await list_mcp_tools_payload()
         schema_map = build_schema_map_from_tools(tools)
         if schema_map:
-            available = set(schema_map.keys())
-            return "", available, schema_map
+            return "", set(schema_map.keys()), schema_map
+        warning = f"The Jenkins MCP server at {JENKINS_MCP_URL} returned an empty tool list."
+        logger.warning(warning)
     except Exception as e:
-        logger.warning(f"Could not fetch MCP tool inventory: {e}")
-    return "", set(), {}
+        warning = f"Could not reach the Jenkins MCP server at {JENKINS_MCP_URL}: {e}"
+        logger.warning(warning, exc_info=True)
+    return warning, set(), {}
 
 
 def extract_text_from_mcp_result(mcp_result) -> str:
@@ -1345,7 +1434,8 @@ def extract_text_from_mcp_result(mcp_result) -> str:
                 return str(value).strip()
         try:
             return json.dumps(mcp_result, ensure_ascii=False, indent=2)
-        except Exception:
+        except (TypeError, ValueError) as e:
+            logger.debug(f"MCP dict result is not JSON-serializable ({e}); falling back to str().")
             return str(mcp_result).strip()
     for attr in ("text", "output", "result"):
         value = getattr(mcp_result, attr, None)
@@ -1382,7 +1472,8 @@ def extract_text_from_mcp_result(mcp_result) -> str:
         return str(content).strip()
     try:
         return json.dumps(mcp_result, ensure_ascii=False, indent=2, default=str)
-    except Exception:
+    except (TypeError, ValueError) as e:
+        logger.debug(f"MCP result is not JSON-serializable ({e}); falling back to str().")
         return str(mcp_result).strip()
 
 
@@ -1403,8 +1494,10 @@ async def call_mcp_tool_safe(tool_name: str, tool_args: dict) -> str:
         try:
             output = await get_build_console_text(tool_args["jobFullName"], tool_args.get("buildNumber"))
             return truncate_text(output)
+        except ConfigurationError:
+            raise
         except Exception as rest_err:
-            logger.warning(f"REST fallback for getBuildLog failed: {rest_err}")
+            logger.warning(f"REST fallback for getBuildLog failed, trying MCP: {rest_err}")
     try:
         async with mcp_session_ctx() as session:
             mcp_result = await asyncio.wait_for(
@@ -1414,7 +1507,7 @@ async def call_mcp_tool_safe(tool_name: str, tool_args: dict) -> str:
             output = extract_text_from_mcp_result(mcp_result)
             return truncate_text(output) if output else "The tool executed successfully, but Jenkins returned empty data."
     except Exception as e:
-        logger.error(f"Error while executing tool {tool_name}: {e}")
+        logger.error(f"Error while executing tool {tool_name}: {e}", exc_info=True)
         if tool_name == "getBuildLog" and tool_args.get("jobFullName"):
             try:
                 output = await get_build_console_text(tool_args["jobFullName"], tool_args.get("buildNumber"))
@@ -1438,6 +1531,10 @@ async def get_mcp_tools_inventory_cached() -> Tuple[str, set, Dict[str, Dict[str
     if cached["data"] is not None and (now - cached["ts"]) < MCP_TOOLS_CACHE_TTL_SECONDS:
         return cached["data"]
     result = await get_mcp_tools_inventory()
+    if not result[2]:
+        # Do not cache a degraded inventory: the next request should retry the MCP server.
+        logger.warning("[MCP cache] Not caching empty inventory; will retry on next request.")
+        return result
     _mcp_tools_cache["data"] = result
     _mcp_tools_cache["ts"]   = now
     logger.info(f"[MCP cache] Refreshed: {len(result[1])} tools (TTL={MCP_TOOLS_CACHE_TTL_SECONDS}s)")
@@ -1583,7 +1680,8 @@ def _format_ts(timestamp_ms) -> str:
         import datetime
         dt = datetime.datetime.utcfromtimestamp(int(timestamp_ms) / 1000)
         return dt.strftime("%Y-%m-%d %H:%M:%S UTC")
-    except Exception:
+    except (TypeError, ValueError, OSError, OverflowError) as e:
+        logger.debug(f"Could not format timestamp {timestamp_ms!r}: {e}")
         return str(timestamp_ms)
 
 
@@ -1596,7 +1694,8 @@ def _format_duration(ms) -> str:
         if mins < 60:   return f"{mins}m {secs_r}s"
         hrs  = mins // 60; mins_r = mins % 60
         return f"{hrs}h {mins_r}m"
-    except Exception:
+    except (TypeError, ValueError) as e:
+        logger.debug(f"Could not format duration {ms!r}: {e}")
         return str(ms)
 
 
@@ -1800,8 +1899,9 @@ async def execute_internal_admin_tool(tool_name: str, tool_args: dict) -> str:
             try:
                 await delete_job(j); ok += 1; results.append(f"[OK] Deleted '{j}'")
             except Exception as e:
+                logger.warning(f"Deleting job '{j}' failed: {e}")
                 results.append(f"[FAILED] '{j}': {e}")
-        return f"Deleted {ok}/{len(jobs)} job(s).\n" + "\n".join(results)
+        return finalize_bulk_result(f"Deleted {ok}/{len(jobs)} job(s).", results, ok=ok)
 
     if tool_name == "disableJobs":
         if not jobs: raise ValueError("jobFullNames is required")
@@ -1810,8 +1910,9 @@ async def execute_internal_admin_tool(tool_name: str, tool_args: dict) -> str:
             try:
                 await disable_job(j); ok += 1; results.append(f"[OK] Disabled '{j}'")
             except Exception as e:
+                logger.warning(f"Disabling job '{j}' failed: {e}")
                 results.append(f"[FAILED] '{j}': {e}")
-        return f"Disabled {ok}/{len(jobs)} job(s).\n" + "\n".join(results)
+        return finalize_bulk_result(f"Disabled {ok}/{len(jobs)} job(s).", results, ok=ok)
 
     if tool_name == "enableJobs":
         if not jobs: raise ValueError("jobFullNames is required")
@@ -1820,8 +1921,9 @@ async def execute_internal_admin_tool(tool_name: str, tool_args: dict) -> str:
             try:
                 await enable_job(j); ok += 1; results.append(f"[OK] Enabled '{j}'")
             except Exception as e:
+                logger.warning(f"Enabling job '{j}' failed: {e}")
                 results.append(f"[FAILED] '{j}': {e}")
-        return f"Enabled {ok}/{len(jobs)} job(s).\n" + "\n".join(results)
+        return finalize_bulk_result(f"Enabled {ok}/{len(jobs)} job(s).", results, ok=ok)
 
     if tool_name == "wipeJobWorkspaces":
         if not jobs: raise ValueError("jobFullNames is required")
@@ -1830,8 +1932,9 @@ async def execute_internal_admin_tool(tool_name: str, tool_args: dict) -> str:
             try:
                 await wipe_job_workspace(j); ok += 1; results.append(f"[OK] Wiped workspace of '{j}'")
             except Exception as e:
+                logger.warning(f"Wiping workspace of job '{j}' failed: {e}")
                 results.append(f"[FAILED] '{j}': {e}")
-        return f"Wiped workspace for {ok}/{len(jobs)} job(s).\n" + "\n".join(results)
+        return finalize_bulk_result(f"Wiped workspace for {ok}/{len(jobs)} job(s).", results, ok=ok)
 
     if tool_name == "deleteBuilds":
         if not job: raise ValueError("jobFullName is required")
@@ -1843,16 +1946,18 @@ async def execute_internal_admin_tool(tool_name: str, tool_args: dict) -> str:
                 await delete_build(job, build); ok += 1
                 results.append(f"[OK] Deleted build '{selector}' of '{job}'")
             except httpx.HTTPStatusError as e:
+                logger.warning(f"Deleting build '{selector}' of '{job}' failed: {describe_http_error(e)}")
                 if e.response.status_code == 403:
                     results.append(f"[DENIED] Build '{selector}' — 403 Forbidden. Check 'Delete' permission.")
                 else:
                     results.append(f"[FAILED] Build '{selector}': HTTP {e.response.status_code}")
             except Exception as e:
+                logger.warning(f"Deleting build '{selector}' of '{job}' failed: {e}")
                 results.append(f"[FAILED] Build '{selector}': {e}")
         summary = f"Deleted {ok}/{len(bns)} build(s) for job '{job}'."
         if ok == 0 and any("DENIED" in r for r in results):
-            summary = f"⚠️ All delete requests were denied by Jenkins (403 Forbidden). Check user permissions."
-        return summary + "\n" + "\n".join(results)
+            summary = "All delete requests were denied by Jenkins (403 Forbidden). Check user permissions."
+        return finalize_bulk_result(summary, results, ok=ok)
 
     if tool_name == "abortBuilds":
         if not job: raise ValueError("jobFullName is required")
@@ -1864,16 +1969,18 @@ async def execute_internal_admin_tool(tool_name: str, tool_args: dict) -> str:
                 await abort_build(job, build); ok += 1
                 results.append(f"[OK] Aborted build '{selector}' of '{job}'")
             except httpx.HTTPStatusError as e:
+                logger.warning(f"Aborting build '{selector}' of '{job}' failed: {describe_http_error(e)}")
                 if e.response.status_code == 403:
                     results.append(f"[DENIED] Build '{selector}' — 403 Forbidden. Check 'Cancel' permission.")
                 else:
                     results.append(f"[FAILED] Build '{selector}': HTTP {e.response.status_code}")
             except Exception as e:
+                logger.warning(f"Aborting build '{selector}' of '{job}' failed: {e}")
                 results.append(f"[FAILED] Build '{selector}': {e}")
         summary = f"Abort requested for {ok}/{len(bns)} build(s) of job '{job}'."
         if ok == 0 and any("DENIED" in r for r in results):
-            summary = f"⚠️ All abort requests were denied by Jenkins (403 Forbidden)."
-        return summary + "\n" + "\n".join(results)
+            summary = "All abort requests were denied by Jenkins (403 Forbidden)."
+        return finalize_bulk_result(summary, results, ok=ok)
 
     raise ValueError(f"Unsupported internal admin tool: {tool_name}")
 
@@ -1899,17 +2006,25 @@ async def build_fix_response(
 
     current_script_type = None
     current_script      = None
+    script_error        = ""
     try:
         config_xml = await get_job_config_xml(job)
         current_script_type, current_script = extract_job_script_and_type(config_xml)
         logger.info(f"Extracted script for job={job}, type={current_script_type}")
-    except Exception as e:
-        logger.warning(f"Could not extract Jenkins script: {e}")
+    except ConfigurationError:
+        raise
+    except httpx.HTTPStatusError as e:
+        script_error = describe_http_error(e)
+        logger.warning(f"Could not fetch config.xml of '{job}': {script_error}")
+    except (ValueError, ET.ParseError, httpx.HTTPError) as e:
+        script_error = str(e)
+        logger.warning(f"Could not extract Jenkins script of '{job}': {script_error}")
 
     if not current_script:
         return ChatResponse(
             reply=(
-                f"I analyzed the build output but could not retrieve the pipeline script from config.xml. "
+                f"I analyzed the build output but could not retrieve the pipeline script of '{job}' "
+                f"from config.xml ({script_error or 'no script found'}). "
                 f"Here is what the log shows:\n\n{extract_error_excerpt(jenkins_output)}"
             ),
             proposed_fix=None, action=None, provider=provider_resolved,
@@ -2002,8 +2117,8 @@ CRITICAL RULES:
                 obj2 = parse_model_json(strip_markdown_fences(repair_content).strip())
                 reply_text = obj2.get("reply", reply_text)
                 pf         = obj2.get("proposed_fix")
-            except Exception:
-                pass
+            except (ValueError, TypeError) as repair_err:
+                logger.warning(f"Repair-mode response was unusable, keeping the first answer: {repair_err}")
 
         proposed_fix = None
         if pf and isinstance(pf, dict):
@@ -2027,10 +2142,14 @@ CRITICAL RULES:
         return ChatResponse(reply=reply_text, proposed_fix=proposed_fix,
                             action=None, provider=provider_resolved, tool_used=tool_name)
 
-    except Exception as json_err:
+    except (ValueError, TypeError, KeyError) as json_err:
         logger.error(f"Error parsing fix JSON: {json_err}\n{traceback.format_exc()}")
         return ChatResponse(
-            reply="I found the Jenkins issue but could not parse the structured response. Please retry.",
+            reply=(
+                "I found the Jenkins issue but the model response could not be parsed "
+                f"({json_err}). Here is the build output I analyzed:\n\n"
+                f"{extract_error_excerpt(jenkins_output)}"
+            ),
             proposed_fix=None, action=None, provider=provider_resolved,
         )
 
@@ -2039,18 +2158,21 @@ CRITICAL RULES:
 # DYNAMIC AGENT CORE
 # ============================================================
 
-async def build_unified_catalog() -> Dict[str, Dict[str, Any]]:
+async def build_unified_catalog() -> Tuple[Dict[str, Dict[str, Any]], str]:
     """
     Fetch the live MCP server catalog and merge with internal REST-backed tools.
     Fully dynamic: adding/removing tools in the MCP server plugin is reflected
     automatically after the cache TTL expires. No code change needed.
+
+    Returns (catalog, warning); `warning` is non-empty when the MCP catalog could
+    not be loaded and only internal tools are available.
     """
-    _, _, mcp_schema_map = await get_mcp_tools_inventory_cached()
+    warning, _, mcp_schema_map = await get_mcp_tools_inventory_cached()
     unified: Dict[str, Dict[str, Any]] = dict(mcp_schema_map)
     for name, spec in INTERNAL_TOOL_SCHEMAS.items():
         unified[name] = spec
     logger.info(f"[Catalog] {len(mcp_schema_map)} MCP + {len(INTERNAL_TOOL_SCHEMAS)} internal = {len(unified)} total tools")
-    return unified
+    return unified, warning
 
 
 def render_catalog_for_llm(tool_schema_map: Dict[str, Dict[str, Any]]) -> str:
@@ -2174,9 +2296,12 @@ When tool_name is null, put your answer or clarification question in direct_repl
 
         return tool_name, requires_conf, direct_reply
 
-    except Exception as exc:
+    except (ValueError, TypeError, AttributeError) as exc:
         logger.error(f"[Phase-1] JSON parse failed: {exc}\n{traceback.format_exc()}")
-        return None, False, None
+        return None, False, (
+            "I could not interpret the tool-selection response from the model "
+            f"({exc}). Please rephrase your request or retry."
+        )
 
 
 async def llm_extract_args_dynamic(
@@ -2251,8 +2376,13 @@ Return ONLY this JSON:
         logger.info(f"[Phase-2] normalized args: {args}")
         return args
 
-    except Exception as exc:
+    except (ValueError, TypeError, AttributeError) as exc:
         logger.error(f"[Phase-2] JSON parse failed for '{tool_name}': {exc}\n{traceback.format_exc()}")
+        if req:
+            raise UpstreamServiceError(
+                f"The model returned unusable arguments for tool '{tool_name}' ({exc}); "
+                f"required parameters are {', '.join(req)}."
+            ) from exc
         return {}
 
 
@@ -2348,7 +2478,9 @@ async def get_agent_response(user_input: str, provider: str = "auto") -> ChatRes
     """
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
-        raise RuntimeError("JENKINS_AUTH environment variable is not set")
+        raise ConfigurationError(
+            "JENKINS_AUTH environment variable is not set — the backend cannot talk to Jenkins."
+        )
 
     user_input      = sanitize_user_input(user_input)
     provider_solved = resolve_provider(provider)
@@ -2359,11 +2491,13 @@ async def get_agent_response(user_input: str, provider: str = "auto") -> ChatRes
 
     try:
         # ── 1. Live unified catalog ──────────────────────────────────────────
-        unified_catalog = await build_unified_catalog()
+        unified_catalog, catalog_warning = await build_unified_catalog()
 
         # ── Fast path: user is asking what tools are available ───────────────
         if _is_catalog_query(user_input):
             lines = [f"Here are the {len(unified_catalog)} Jenkins tools I can use:\n"]
+            if catalog_warning:
+                lines.append(f"Note — only internal tools are available right now: {catalog_warning}\n")
             mcp_tools      = [(n, s) for n, s in unified_catalog.items() if n not in INTERNAL_TOOL_SCHEMAS]
             internal_tools = [(n, s) for n, s in unified_catalog.items() if n in INTERNAL_TOOL_SCHEMAS]
             if mcp_tools:
@@ -2416,6 +2550,8 @@ async def get_agent_response(user_input: str, provider: str = "auto") -> ChatRes
 
         # ── 4. Phase-2: LLM extracts arguments ──────────────────────────────
         tool_spec = unified_catalog[tool_name]
+        if catalog_warning:
+            logger.warning(f"[Agent] Running with a degraded tool catalog: {catalog_warning}")
         tool_args = await llm_extract_args_dynamic(
             user_input=user_input,
             tool_name=tool_name,
@@ -2459,20 +2595,19 @@ async def get_agent_response(user_input: str, provider: str = "auto") -> ChatRes
         )
 
     except PermissionError as e:
+        # Jenkins refused the action: this is an answer for the user, not a server failure.
         logger.warning(f"[Agent] Permission error: {e}")
         return ChatResponse(reply=str(e), proposed_fix=None, action=None, provider=provider_solved)
-
-    except Exception as exc:
-        logger.error(f"[Agent] Unhandled error: {exc}\n{traceback.format_exc()}")
-        return ChatResponse(reply=f"Technical Error: {exc}",
-                            proposed_fix=None, action=None, provider=provider_solved)
 
 
 # ============================================================
 # CATALOG ENDPOINT HELPERS
 # ============================================================
 
-def build_tools_catalog_response(mcp_schema_map: Dict[str, Dict[str, Any]]) -> ToolsCatalogResponse:
+def build_tools_catalog_response(
+    mcp_schema_map: Dict[str, Dict[str, Any]],
+    warning: str = "",
+) -> ToolsCatalogResponse:
     """Build the /mcp-tools API response. Grouped into MCP tools and internal tools."""
     all_tools: List[ToolListItem] = []
     for name, spec in mcp_schema_map.items():
@@ -2500,6 +2635,7 @@ def build_tools_catalog_response(mcp_schema_map: Dict[str, Dict[str, Any]]) -> T
         tool_count=len(all_tools),
         groups=groups,
         raw_tools=all_tools,
+        warning=warning or None,
     )
 
 
@@ -2551,6 +2687,42 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ============================================================
+# ERROR HANDLERS
+# ============================================================
+
+@app.exception_handler(ConfigurationError)
+async def handle_configuration_error(request: Request, exc: ConfigurationError):
+    logger.error(f"Configuration error on {request.url.path}: {exc}")
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(UpstreamServiceError)
+async def handle_upstream_error(request: Request, exc: UpstreamServiceError):
+    logger.error(f"Upstream failure on {request.url.path}: {exc}")
+    return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
+@app.exception_handler(PermissionError)
+async def handle_permission_error(request: Request, exc: PermissionError):
+    logger.warning(f"Permission denied on {request.url.path}: {exc}")
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+
+@app.exception_handler(httpx.HTTPStatusError)
+async def handle_httpx_status_error(request: Request, exc: httpx.HTTPStatusError):
+    detail = describe_http_error(exc)
+    logger.error(f"Upstream HTTP error on {request.url.path}: {detail}")
+    status = 404 if exc.response.status_code == 404 else 502
+    return JSONResponse(status_code=status, content={"detail": f"Jenkins request failed — {detail}"})
+
+
+@app.exception_handler(httpx.HTTPError)
+async def handle_httpx_transport_error(request: Request, exc: httpx.HTTPError):
+    logger.error(f"Upstream transport error on {request.url.path}: {exc}")
+    return JSONResponse(status_code=502, content={"detail": f"Could not reach Jenkins: {exc}"})
 
 
 # ============================================================
@@ -2624,30 +2796,48 @@ async def save_stchatgpt_config(req: STChatGPTConfigRequest):
 async def get_mcp_tools_catalog():
     """Returns the live tool catalog as seen by the LLM (MCP server tools + internal tools)."""
     try:
-        unified = await build_unified_catalog()
-        return build_tools_catalog_response(unified)
+        unified, warning = await build_unified_catalog()
+    except (ConfigurationError, UpstreamServiceError, httpx.HTTPError):
+        raise
     except Exception as e:
         logger.error(f"Failed to build tools catalog: {e}\n{traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"Failed to load MCP tools catalog: {e}")
+    return build_tools_catalog_response(unified, warning)
 
 
 @app.post("/mcp-tools/refresh")
 async def refresh_mcp_tools_cache():
     """Force a refresh of the MCP tools cache (useful after adding/removing tools in Jenkins)."""
     await invalidate_mcp_tools_cache()
-    unified = await build_unified_catalog()
+    try:
+        unified, warning = await build_unified_catalog()
+    except (ConfigurationError, UpstreamServiceError, httpx.HTTPError):
+        raise
+    except Exception as e:
+        logger.error(f"Failed to refresh tools catalog: {e}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=f"Failed to refresh MCP tools cache: {e}")
     return {
-        "status":     "ok",
+        "status":     "degraded" if warning else "ok",
         "tool_count": len(unified),
         "mcp_count":  len(unified) - len(INTERNAL_TOOL_SCHEMAS),
         "internal_count": len(INTERNAL_TOOL_SCHEMAS),
-        "message":    "MCP tools cache refreshed successfully.",
+        "warning":    warning or None,
+        "message":    warning or "MCP tools cache refreshed successfully.",
     }
 
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest):
-    return await get_agent_response(request.message, request.provider)
+    try:
+        return await get_agent_response(request.message, request.provider)
+    except (HTTPException, ConfigurationError, UpstreamServiceError, PermissionError, httpx.HTTPError):
+        raise
+    except ValueError as e:
+        logger.warning(f"Invalid chat request: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Unhandled error in chat_endpoint: {e}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=f"Unexpected server error: {e}")
 
 
 @app.post("/apply-fix", response_model=ApplyFixResponse)
@@ -2683,8 +2873,11 @@ async def apply_fix_endpoint(req: ApplyFixRequest):
         logger.info(f"Apply-fix succeeded for job={req.job_name}")
         return ApplyFixResponse(status="ok", message=message)
 
-    except HTTPException:
+    except (HTTPException, ConfigurationError, PermissionError, httpx.HTTPError):
         raise
+    except (ValueError, ET.ParseError) as e:
+        logger.warning(f"Apply-fix rejected for job={req.job_name}: {e}")
+        raise HTTPException(status_code=400, detail=f"Apply-fix rejected: {e}")
     except Exception as e:
         logger.error(f"Error in apply_fix_endpoint: {e}\n{traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"Apply-fix failed: {e}")
