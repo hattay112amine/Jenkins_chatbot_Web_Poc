@@ -64,7 +64,8 @@ const App = () => {
     if (typeof window === 'undefined') return 'auto';
     try {
       return normalizeProviderValue(window.localStorage.getItem('llmProvider') || 'auto');
-    } catch {
+    } catch (err) {
+      console.warn('Could not read the stored LLM provider, defaulting to auto:', err);
       return 'auto';
     }
   });
@@ -112,8 +113,8 @@ const App = () => {
   useEffect(() => {
     try {
       window.localStorage.setItem('llmProvider', llmProvider);
-    } catch {
-      // ignore storage errors
+    } catch (err) {
+      console.warn('Could not persist the LLM provider selection:', err);
     }
   }, [llmProvider]);
 
@@ -1599,6 +1600,7 @@ const App = () => {
       : rawTools.length || 0;
     const source = payload.source || 'backend';
     const generatedAt = payload.generated_at || '';
+    const catalogWarning = payload.warning || '';
 
     return (
       <div style={styles.confirmationOverlay} onClick={() => setToolsCatalog((p) => ({ ...p, open: false }))}>
@@ -1629,6 +1631,10 @@ const App = () => {
 
             {!toolsCatalog.loading && toolsCatalog.error && (
               <div style={styles.toolsErrorBox}>{toolsCatalog.error}</div>
+            )}
+
+            {!toolsCatalog.loading && !toolsCatalog.error && catalogWarning && (
+              <div style={styles.toolsErrorBox}>{catalogWarning}</div>
             )}
 
             {!toolsCatalog.loading && !toolsCatalog.error && groups.length === 0 && (
