@@ -3,6 +3,7 @@ import re
 import json
 import asyncio
 import hashlib
+import hmac
 import time
 import uuid
 import traceback
@@ -11,9 +12,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Literal, Optional, Tuple, List, Dict, Any
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -30,8 +32,17 @@ logger = logging.getLogger(__name__)
 # CONFIG
 # ============================================================
 
+APP_API_KEY        = os.getenv("APP_API_KEY", "").strip()
 JENKINS_BASE_URL   = os.getenv("JENKINS_URL", "http://localhost:8080").rstrip("/")
 JENKINS_MCP_URL    = os.getenv("JENKINS_MCP_URL", "http://localhost:8080/mcp-server/sse")
+CORS_ALLOW_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ALLOW_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
 
 MODEL_NAME    = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
 OLLAMA_API_URL = os.getenv("OLLAMA_API_URL", "http://localhost:11434/api/chat")
@@ -702,6 +713,30 @@ def sanitize_user_input(text: str) -> str:
     return cleaned or text.strip()
 
 
+def _invalid_jenkins_input() -> HTTPException:
+    return HTTPException(status_code=400, detail="Invalid Jenkins job or build selector.")
+
+
+def validate_job_name(value: str) -> List[str]:
+    if not isinstance(value, str):
+        raise _invalid_jenkins_input()
+    normalized = value.strip()
+    if not normalized or normalized.startswith("/"):
+        raise _invalid_jenkins_input()
+
+    segments = normalized.split("/")
+    for segment in segments:
+        if (
+            not segment
+            or not segment.strip()
+            or segment in {".", ".."}
+            or any(char in segment for char in ("?", "#", "%", "\\"))
+            or any(ord(char) < 32 or ord(char) == 127 for char in segment)
+        ):
+            raise _invalid_jenkins_input()
+    return segments
+
+
 def clean_job_name(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -712,6 +747,7 @@ def clean_job_name(value: Optional[str]) -> Optional[str]:
         s = s[1:-1].strip()
     s = re.sub(r"^(?:the\s+)?job\s+named\s+", "", s, flags=re.IGNORECASE)
     s = re.sub(r"^(?:the\s+)?job\s+",         "", s, flags=re.IGNORECASE)
+    validate_job_name(s)
     s = s.rstrip(".,;:!?")
     return s or None
 
@@ -798,26 +834,40 @@ def is_complete_fix_payload(pf: dict) -> bool:
     return True
 
 
-def normalize_build_number(value):
-    if value is None:       return None
-    if isinstance(value, int): return value
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:      return None
-        if s.isdigit(): return int(s)
-        return s
-    return value
-
-
 def coerce_build_selector(build_number) -> str:
-    if build_number is None:  return "lastBuild"
+    if build_number is None:
+        return "lastBuild"
+    if isinstance(build_number, bool):
+        raise _invalid_jenkins_input()
+    if isinstance(build_number, int):
+        if build_number > 0:
+            return str(build_number)
+        raise _invalid_jenkins_input()
     if isinstance(build_number, str):
         s = build_number.strip()
-        if not s: return "lastBuild"
-        if s.lower() in {"last", "lastbuild", "latest"}: return "lastBuild"
-        return s
-    if isinstance(build_number, int): return str(build_number)
-    return str(build_number)
+        if not s:
+            raise _invalid_jenkins_input()
+        known_tokens = {
+            "lastbuild": "lastBuild",
+            "lastfailedbuild": "lastFailedBuild",
+            "lastsuccessfulbuild": "lastSuccessfulBuild",
+            "laststablebuild": "lastStableBuild",
+            "lastunsuccessfulbuild": "lastUnsuccessfulBuild",
+            "lastcompletedbuild": "lastCompletedBuild",
+            "last": "lastBuild",
+            "latest": "lastBuild",
+        }
+        if s.lower() in known_tokens:
+            return known_tokens[s.lower()]
+        if s.isdigit() and int(s) > 0:
+            return str(int(s))
+    raise _invalid_jenkins_input()
+
+
+def normalize_build_number(value):
+    if value is None:
+        return None
+    return coerce_build_selector(value)
 
 
 def normalize_admin_tool_args(tool_name: str, tool_args: dict) -> dict:
@@ -829,7 +879,7 @@ def normalize_admin_tool_args(tool_name: str, tool_args: dict) -> dict:
         if isinstance(raw, list):
             out["jobFullNames"] = [clean_job_name(j) for j in raw if j]
         elif isinstance(raw, str):
-            out["jobFullNames"] = [j.strip() for j in raw.split(",") if j.strip()]
+            out["jobFullNames"] = [clean_job_name(j) for j in raw.split(",") if j.strip()]
     if "jobFullName" in out and out.get("jobFullName") is not None:
         out["jobFullName"] = clean_job_name(out.get("jobFullName"))
     if "buildNumbers" in out:
@@ -997,8 +1047,9 @@ async def llm_chat(
 # ============================================================
 
 def _job_path_from_full_name(job_full_name: str) -> str:
-    parts = job_full_name.strip("/").split("/")
-    return "/job/" + "/job/".join(parts)
+    parts = validate_job_name(job_full_name)
+    encoded_parts = [quote(part, safe="") for part in parts]
+    return "/job/" + "/job/".join(encoded_parts)
 
 
 async def _get_crumb_headers(client: httpx.AsyncClient) -> dict:
@@ -1098,13 +1149,13 @@ async def wipe_job_workspace(job_full_name: str):
 
 async def delete_build(job_full_name: str, build_number=None):
     job_path = _job_path_from_full_name(job_full_name)
-    selector = coerce_build_selector(build_number)
+    selector = quote(coerce_build_selector(build_number), safe="")
     await _jenkins_post(f"{job_path}/{selector}/doDelete")
 
 
 async def abort_build(job_full_name: str, build_number=None):
     job_path = _job_path_from_full_name(job_full_name)
-    selector = coerce_build_selector(build_number)
+    selector = quote(coerce_build_selector(build_number), safe="")
     await _jenkins_post(f"{job_path}/{selector}/stop")
 
 
@@ -1112,7 +1163,7 @@ async def get_build_console_text(job_full_name: str, build_number=None) -> str:
     auth_header = os.getenv("JENKINS_AUTH")
     if not auth_header:
         raise RuntimeError("JENKINS_AUTH environment variable is not set")
-    selector = coerce_build_selector(build_number)
+    selector = quote(coerce_build_selector(build_number), safe="")
     job_path  = _job_path_from_full_name(job_full_name)
     url = f"{JENKINS_BASE_URL}{job_path}/{selector}/consoleText"
     timeout = httpx.Timeout(connect=30.0, read=None, write=None, pool=None)
@@ -2509,6 +2560,9 @@ def build_tools_catalog_response(mcp_schema_map: Dict[str, Dict[str, Any]]) -> T
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not APP_API_KEY:
+        logger.error("APP_API_KEY is not set; protected endpoints will reject requests with HTTP 503.")
+
     provider = resolve_provider(None)
     if provider == "ollama":
         logger.info(f"Startup: warming up Ollama model '{MODEL_NAME}' (num_gpu={OLLAMA_NUM_GPU})...")
@@ -2542,14 +2596,38 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="ST Jenkins AI Assistant", version="4.0", lifespan=lifespan)
+async def require_api_key(
+    x_api_key: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+):
+    if not APP_API_KEY:
+        raise HTTPException(status_code=503, detail="Service authentication is not configured.")
+
+    provided_key = x_api_key
+    if not provided_key and authorization:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() == "bearer" and token:
+            provided_key = token.strip()
+
+    if not provided_key or not hmac.compare_digest(provided_key, APP_API_KEY):
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+
+app = FastAPI(
+    title="ST Jenkins AI Assistant",
+    version="4.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ALLOW_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Accept", "Authorization", "Content-Type", "X-API-Key"],
 )
 
 
@@ -2562,26 +2640,11 @@ async def health():
     return {
         "status": "ok",
         "version": "4.0",
-        "provider_default": DEFAULT_LLM_PROVIDER,
-        "ollama_model": MODEL_NAME,
-        "gpu_config": {
-            "num_gpu":    OLLAMA_NUM_GPU,
-            "num_thread": OLLAMA_NUM_THREAD,
-            "num_keep":   OLLAMA_NUM_KEEP,
-        },
-        "stchatgpt_persona":          STCHATGPT_PERSONA,
-        "stchatgpt_client_app_name":  STCHATGPT_CLIENT_APP_NAME,
-        "stchatgpt_base_url":         STCHATGPT_BASE_URL,
         "stchatgpt_runtime_configured": bool(load_stchatgpt_runtime_config().get("api_key")),
-        "stchatgpt_runtime_file":     str(STCHATGPT_RUNTIME_FILE),
-        "mcp_url":                    JENKINS_MCP_URL,
-        "mcp_cache_ttl_seconds":      MCP_TOOLS_CACHE_TTL_SECONDS,
-        "supported_providers":        ["auto", "ollama", "openai", "stchatgpt"],
-        "routing": "dynamic — tool selection driven by live MCP catalog injected into LLM system prompt",
     }
 
 
-@app.get("/stchatgpt-config", response_model=STChatGPTConfigResponse)
+@app.get("/stchatgpt-config", response_model=STChatGPTConfigResponse, dependencies=[Depends(require_api_key)])
 async def get_stchatgpt_config():
     cfg = load_stchatgpt_runtime_config()
     return {
@@ -2596,7 +2659,7 @@ async def get_stchatgpt_config():
     }
 
 
-@app.post("/stchatgpt-config", response_model=STChatGPTConfigResponse)
+@app.post("/stchatgpt-config", response_model=STChatGPTConfigResponse, dependencies=[Depends(require_api_key)])
 async def save_stchatgpt_config(req: STChatGPTConfigRequest):
     try:
         req_data = req.model_dump() if hasattr(req, "model_dump") else req.dict()
@@ -2617,10 +2680,10 @@ async def save_stchatgpt_config(req: STChatGPTConfigRequest):
         raise
     except Exception as e:
         logger.error(f"Failed to save ST ChatGPT config: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"Failed to save ST ChatGPT configuration: {e}")
+        raise HTTPException(status_code=500, detail="Failed to save ST ChatGPT configuration.")
 
 
-@app.get("/mcp-tools", response_model=ToolsCatalogResponse)
+@app.get("/mcp-tools", response_model=ToolsCatalogResponse, dependencies=[Depends(require_api_key)])
 async def get_mcp_tools_catalog():
     """Returns the live tool catalog as seen by the LLM (MCP server tools + internal tools)."""
     try:
@@ -2628,10 +2691,10 @@ async def get_mcp_tools_catalog():
         return build_tools_catalog_response(unified)
     except Exception as e:
         logger.error(f"Failed to build tools catalog: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"Failed to load MCP tools catalog: {e}")
+        raise HTTPException(status_code=500, detail="Failed to load MCP tools catalog.")
 
 
-@app.post("/mcp-tools/refresh")
+@app.post("/mcp-tools/refresh", dependencies=[Depends(require_api_key)])
 async def refresh_mcp_tools_cache():
     """Force a refresh of the MCP tools cache (useful after adding/removing tools in Jenkins)."""
     await invalidate_mcp_tools_cache()
@@ -2645,12 +2708,12 @@ async def refresh_mcp_tools_cache():
     }
 
 
-@app.post("/chat", response_model=ChatResponse)
+@app.post("/chat", response_model=ChatResponse, dependencies=[Depends(require_api_key)])
 async def chat_endpoint(request: ChatRequest):
     return await get_agent_response(request.message, request.provider)
 
 
-@app.post("/apply-fix", response_model=ApplyFixResponse)
+@app.post("/apply-fix", response_model=ApplyFixResponse, dependencies=[Depends(require_api_key)])
 async def apply_fix_endpoint(req: ApplyFixRequest):
     try:
         logger.info(f"Apply-fix: job={req.job_name}, type={req.script_type}, auto_trigger={req.auto_trigger}")
@@ -2687,7 +2750,7 @@ async def apply_fix_endpoint(req: ApplyFixRequest):
         raise
     except Exception as e:
         logger.error(f"Error in apply_fix_endpoint: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"Apply-fix failed: {e}")
+        raise HTTPException(status_code=500, detail="Apply-fix failed.")
 
 
 if __name__ == "__main__":
