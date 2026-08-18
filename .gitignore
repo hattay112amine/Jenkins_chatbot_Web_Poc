@@ -4,4 +4,6 @@ __pycache__/
 node_modules/
 venv/
 dist/
-build/
+build/.pytest_cache/
+.coverage
+htmlcov/
